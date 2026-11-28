@@ -1,0 +1,245 @@
+@ECHO ON
+SETLOCAL EnableDelayedExpansion
+
+REM ============================================
+REM  DEPLOYTM_SINGOLO.bat
+REM  Uninstall + Reinstall Trend Micro Vision One
+REM  Richiede: privilegi amministrativi, psexec
+REM ============================================
+
+REM --- Verifica privilegi amministrativi locali ---
+net session >nul 2>&1
+IF !ERRORLEVEL! NEQ 0 (
+    ECHO [ERRORE] Questo script deve essere eseguito come Amministratore!
+    ECHO          Tasto destro ^> Esegui come amministratore
+    PAUSE
+    EXIT /B 1
+)
+ECHO [OK] Privilegi amministrativi verificati
+
+REM --- Verifica che psexec sia disponibile ---
+where psexec >nul 2>&1
+IF !ERRORLEVEL! NEQ 0 (
+    ECHO [ERRORE] psexec non trovato nel PATH!
+    ECHO          Installare PsTools o aggiungere la cartella al PATH.
+    PAUSE
+    EXIT /B 1
+)
+ECHO [OK] psexec trovato
+
+REM --- Input nome PC ---
+SET PCNAME=%1
+IF "%PCNAME%"=="" (
+    SET /P PCNAME=Inserisci il nome del PC di destinazione: 
+)
+SET PCNAME=%PCNAME: =%
+
+IF "%PCNAME%"=="" (
+    ECHO [ERRORE] Nome PC non inserito!
+    PAUSE
+    EXIT /B 1
+)
+
+ECHO ============================================
+ECHO  UNINSTALL + REINSTALL TM su %PCNAME%
+ECHO  Inizio: %DATE% %TIME%
+ECHO ============================================
+
+REM --- [1/7] Verifica raggiungibilita ---
+ECHO [1/7] Verifico raggiungibilita di %PCNAME%...
+ping -n 2 %PCNAME% >nul 2>&1
+IF !ERRORLEVEL! NEQ 0 (
+    ECHO [ERRORE] PC %PCNAME% non raggiungibile!
+    PAUSE
+    EXIT /B 1
+)
+ECHO [OK] PC %PCNAME% raggiungibile
+
+REM --- Verifica accesso alla share amministrativa ---
+IF NOT EXIST "\\%PCNAME%\C$" (
+    ECHO [ERRORE] Impossibile accedere a \\%PCNAME%\C$ - verificare permessi!
+    PAUSE
+    EXIT /B 1
+)
+ECHO [OK] Share amministrativa accessibile
+
+REM --- [2/7] Copia files (uninstaller + installer) ---
+ECHO [2/7] Copio i files sul PC %PCNAME%...
+robocopy "C:\DEPLOYTM" "\\%PCNAME%\C$\Temp\DeployTM" /E /R:2 /W:5
+SET RC=!ERRORLEVEL!
+ECHO     robocopy exit code: !RC!
+IF !RC! GEQ 8 (
+    ECHO [ERRORE] Copia fallita su %PCNAME%! robocopy exit code !RC!
+    PAUSE
+    EXIT /B 1
+)
+ECHO [OK] Copia completata
+
+REM --- Verifica che l'uninstaller esista sul target ---
+IF NOT EXIST "\\%PCNAME%\C$\Temp\DeployTM\V1ESUninstallTool.exe" (
+    ECHO [ERRORE] V1ESUninstallTool.exe non trovato sul target!
+    PAUSE
+    EXIT /B 1
+)
+ECHO [OK] File uninstaller presente sul target
+
+REM --- [3/7] FASE 1: DISINSTALLAZIONE ---
+REM NOTA: V1ESUninstallTool.exe senza parametri = disinstallazione completa
+REM       di tutti i componenti (SEP, SWP, XBC, CE, ZTSA).
+REM       Se SWP ha self-protection password abilitata, usare:
+REM       V1ESUninstallTool.exe --swp-password=TUAPASSWORD
+REM       Il tool scade 7 giorni dopo il download dalla console Vision One.
+ECHO [3/7] Disinstallo Trend Micro su %PCNAME%...
+ECHO     (senza parametri = disinstallazione completa di tutti i componenti)
+
+REM Usiamo psexec -w per impostare la working directory e attendere il completamento.
+REM Il flag -h eleva il token sul target.
+psexec \\%PCNAME% -h -w "C:\Temp\DeployTM" cmd /c "C:\Temp\DeployTM\V1ESUninstallTool.exe"
+SET RC=!ERRORLEVEL!
+ECHO     psexec uninstall exit code: !RC!
+IF !RC! NEQ 0 (
+    ECHO [WARNING] psexec uninstall ha restituito exit code !RC!
+    ECHO          Potrebbe essere normale se il tool spawna processi figli.
+)
+
+REM --- Attesa iniziale: il tool potrebbe aver spawnato processi figli ---
+ECHO Attendo 2 minuti prima di iniziare la verifica attiva...
+timeout /t 120 /nobreak >nul
+
+REM --- CONTROLLO ATTIVO: Verifica che l'uninstall sia completato ---
+ECHO Verifico completamento disinstallazione su %PCNAME%...
+SET MAX_TENTATIVI=30
+SET TENTATIVO=0
+SET UNINSTALL_OK=0
+
+:LOOP_CHECK_UNINSTALL
+SET /A TENTATIVO+=1
+ECHO.
+ECHO   --- Tentativo !TENTATIVO!/!MAX_TENTATIVI! ---
+
+REM Check 1: Processo uninstaller ancora in esecuzione?
+psexec \\%PCNAME% -h cmd /c "tasklist /FI \"IMAGENAME eq V1ESUninstallTool.exe\" 2>nul | findstr /I /C:\"V1ESUninstallTool\" >nul"
+IF !ERRORLEVEL!==0 (
+    ECHO   [ATTESA] V1ESUninstallTool.exe ancora in esecuzione...
+    GOTO WAIT_AND_RETRY
+)
+ECHO   [OK] V1ESUninstallTool.exe non piu' in esecuzione
+
+REM Check 2: Servizio TmCCSF ancora attivo?
+psexec \\%PCNAME% -h cmd /c "sc query TmCCSF 2>nul | findstr /I /C:\"RUNNING\" >nul"
+IF !ERRORLEVEL!==0 (
+    ECHO   [ATTESA] Servizio TmCCSF ancora attivo...
+    GOTO WAIT_AND_RETRY
+)
+ECHO   [OK] Servizio TmCCSF non piu' attivo
+
+REM Check 3: Processi Trend Micro residui?
+psexec \\%PCNAME% -h cmd /c "tasklist 2>nul | findstr /I /C:\"TmListen\" /C:\"Ntrtscan\" /C:\"PccNTMon\" /C:\"TmProxy\" /C:\"coreServiceShell\" /C:\"ds_agent\" >nul"
+IF !ERRORLEVEL!==0 (
+    ECHO   [ATTESA] Processi Trend Micro residui ancora attivi...
+    GOTO WAIT_AND_RETRY
+)
+ECHO   [OK] Nessun processo Trend Micro residuo
+
+REM Check 4: Servizio completamente rimosso dal registro?
+psexec \\%PCNAME% -h cmd /c "sc query TmCCSF >nul 2>&1"
+IF !ERRORLEVEL!==0 (
+    ECHO   [INFO] Il servizio TmCCSF esiste ancora ma e' fermo (potrebbe servire un reboot)
+) ELSE (
+    ECHO   [OK] Servizio TmCCSF rimosso
+)
+
+REM Tutti i controlli superati
+SET UNINSTALL_OK=1
+ECHO.
+ECHO [OK] Disinstallazione TM completata e verificata su %PCNAME%
+GOTO UNINSTALL_DONE
+
+:WAIT_AND_RETRY
+IF !TENTATIVO! GEQ !MAX_TENTATIVI! (
+    ECHO.
+    ECHO [ERRORE] Timeout: disinstallazione non completata dopo !MAX_TENTATIVI! tentativi (~15 minuti).
+    ECHO          Verificare manualmente %PCNAME%.
+    SET /P CONTINUA=Vuoi procedere comunque con DISM/SFC? (S/N): 
+    IF /I NOT "!CONTINUA!"=="S" (
+        PAUSE
+        EXIT /B 1
+    )
+    GOTO UNINSTALL_DONE
+)
+ECHO   Attendo 30 secondi prima del prossimo controllo...
+timeout /t 30 /nobreak >nul
+GOTO LOOP_CHECK_UNINSTALL
+
+:UNINSTALL_DONE
+
+REM --- [4/7] DISM RestoreHealth ---
+ECHO.
+ECHO [4/7] Eseguo DISM /RestoreHealth su %PCNAME% (puo' richiedere 10-15 minuti)...
+psexec \\%PCNAME% -h cmd /c "DISM /Online /Cleanup-Image /RestoreHealth"
+SET RC=!ERRORLEVEL!
+IF !RC! NEQ 0 (
+    ECHO [WARNING] DISM ha restituito exit code !RC!
+) ELSE (
+    ECHO [OK] DISM completato con successo
+)
+
+REM --- [5/7] SFC Scannow ---
+ECHO [5/7] Eseguo SFC /scannow su %PCNAME% (puo' richiedere 10-15 minuti)...
+psexec \\%PCNAME% -h cmd /c "sfc /scannow"
+SET RC=!ERRORLEVEL!
+IF !RC! NEQ 0 (
+    ECHO [WARNING] SFC ha restituito exit code !RC!
+) ELSE (
+    ECHO [OK] SFC completato con successo
+)
+
+REM --- [6/7] FASE 2: REINSTALLAZIONE ---
+ECHO.
+ECHO [6/7] Installo Trend Micro su %PCNAME% (silent)...
+psexec \\%PCNAME% -h cmd /c "C:\Temp\DeployTM\EndpointBasecamp.exe /S /V/qn"
+SET RC=!ERRORLEVEL!
+IF !RC! NEQ 0 (
+    ECHO [WARNING] Installer ha restituito exit code !RC!
+) ELSE (
+    ECHO [OK] Comando installazione inviato
+)
+
+ECHO Attendo 5 minuti per completamento installazione...
+timeout /t 300 /nobreak >nul
+
+REM --- [7/7] FASE 3: VERIFICA FINALE ---
+ECHO.
+ECHO [7/7] Verifiche finali su %PCNAME%...
+
+ECHO.
+ECHO   --- Verifica servizio TmCCSF ---
+psexec \\%PCNAME% -h cmd /c "sc query TmCCSF | findstr /I /C:\"RUNNING\" >nul"
+IF !ERRORLEVEL!==0 (
+    ECHO   [OK] Servizio TmCCSF attivo e in esecuzione
+) ELSE (
+    ECHO   [WARNING] Servizio TmCCSF NON in stato RUNNING!
+    ECHO            Potrebbe essere necessario attendere ancora o verificare manualmente.
+)
+
+ECHO.
+ECHO   --- Verifica firma version.dll ---
+psexec \\%PCNAME% -h powershell -ExecutionPolicy Bypass -Command "(Get-AuthenticodeSignature 'C:\Windows\System32\version.dll').Status"
+
+REM --- Pulizia file temporanei sul target ---
+ECHO.
+ECHO   --- Pulizia files temporanei ---
+rmdir /S /Q "\\%PCNAME%\C$\Temp\DeployTM" 2>nul
+IF !ERRORLEVEL!==0 (
+    ECHO   [OK] Cartella DeployTM rimossa dal target
+) ELSE (
+    ECHO   [INFO] Cartella DeployTM non rimossa - rimuovere manualmente se necessario
+)
+
+ECHO.
+ECHO ============================================
+ECHO  COMPLETATO %PCNAME%: %DATE% %TIME%
+ECHO ============================================
+
+PAUSE
+ENDLOCAL
