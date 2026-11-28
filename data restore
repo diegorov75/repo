@@ -1,0 +1,343 @@
+#!/usr/bin/env bash
+###############################################################################
+#  imaging-ssd-usb.sh  -  Acquisizione forense di SSD instabile con ddrescue
+#                         VARIANTE USB-HARDENED
+#
+#  Differenze rispetto alla versione base:
+#    - si aggancia al disco tramite link STABILE /dev/disk/by-id/... invece
+#      della lettera /dev/sdX (che cambia a ogni reset del bridge USB);
+#    - se il disco "sparisce" (reset del bridge / power-cycle), ATTENDE la
+#      ricomparsa, ri-applica il read-only sul nuovo nodo e RIPRENDE dal mapfile;
+#    - timeout di default piu' alto (USB e' piu' lento a rispondere).
+#
+#  Strategia "colpo singolo": massima resa, minimo stress sul controller.
+#    Fase 1 -> avanti veloce (no-scrape/no-trim) | Fase 2 -> indietro
+#    Fase 3 -> retry mirati limitati (opzionale)
+#
+#  USO:
+#     sudo ./imaging-ssd-usb.sh <SORGENTE> <CARTELLA_DEST> [CASE_ID]
+#     <SORGENTE> puo' essere /dev/sdX (verra' risolto in by-id)
+#                oppure direttamente /dev/disk/by-id/usb-...
+#  ESEMPIO:
+#     sudo ./imaging-ssd-usb.sh /dev/sdb /mnt/recovery CASE-2026-001
+#
+#  ATTENZIONE: destinazione su DISCO DIVERSO, spazio >= disco sorgente.
+###############################################################################
+
+set -uo pipefail
+
+# ------------------------------- Parametri ----------------------------------
+SOURCE_ARG="${1:-}"
+DEST_DIR="${2:-}"
+CASE_ID="${3:-CASE-$(date +%Y%m%d-%H%M%S)}"
+
+BS=4096            # block size (allineato a pagina NAND)
+TIMEOUT="60s"      # piu' alto in USB: non scartare zone solo "lente"
+WAIT_TIMEOUT=300   # secondi di attesa max per la ricomparsa del disco
+
+# -------------------------------- Colori ------------------------------------
+RED=$'\e[31m'; GRN=$'\e[32m'; YLW=$'\e[33m'; CYN=$'\e[36m'; RST=$'\e[0m'
+
+# --------------------------- File di lavoro ---------------------------------
+IMG="${DEST_DIR}/${CASE_ID}.img"
+MAP="${DEST_DIR}/${CASE_ID}.map"
+LOG="${DEST_DIR}/${CASE_ID}.log"
+MANIFEST="${DEST_DIR}/${CASE_ID}.manifest.txt"
+
+# Variabili popolate a runtime
+STABLE_LINK=""     # /dev/disk/by-id/... (stabile)
+REALDEV=""         # /dev/sdX corrente (cambia con le ri-enumerazioni)
+
+# ------------------------------ Funzioni log --------------------------------
+log()  { echo "${CYN}[$(date +%H:%M:%S)]${RST} $*" | tee -a "$LOG"; }
+ok()   { echo "${GRN}[OK]${RST} $*"   | tee -a "$LOG"; }
+warn() { echo "${YLW}[!]${RST}  $*"   | tee -a "$LOG"; }
+die()  { echo "${RED}[X]${RST}  $*"   | tee -a "$LOG" >&2; exit 1; }
+
+# ============================================================================
+#  Risoluzione del link stabile by-id a partire dall'argomento utente
+# ============================================================================
+resolve_stable_link() {
+    local input="$1"
+    # gia' un by-id -> usalo cosi' com'e'
+    if [[ "$input" == /dev/disk/by-id/* ]]; then
+        STABLE_LINK="$input"
+        REALDEV="$(readlink -f "$input" 2>/dev/null || true)"
+        return 0
+    fi
+    # input tipo /dev/sdX -> cerca il by-id del disco intero
+    local target; target="$(readlink -f "$input" 2>/dev/null || true)"
+    [[ -n "$target" ]] || { STABLE_LINK="$input"; return 1; }
+    local candidates=() link pref
+    for link in /dev/disk/by-id/*; do
+        [[ -e "$link" ]] || continue
+        [[ "$link" == *-part* ]] && continue          # scarta le partizioni
+        if [[ "$(readlink -f "$link")" == "$target" ]]; then
+            candidates+=("$link")
+        fi
+    done
+    if (( ${#candidates[@]} == 0 )); then
+        STABLE_LINK="$input"; REALDEV="$target"; return 1   # nessun by-id
+    fi
+    # preferenza di stabilita': wwn > usb > ata > scsi > nvme > primo disponibile
+    for pref in wwn usb ata scsi nvme; do
+        for link in "${candidates[@]}"; do
+            if [[ "$(basename "$link")" == ${pref}-* ]]; then
+                STABLE_LINK="$link"; REALDEV="$target"; return 0
+            fi
+        done
+    done
+    STABLE_LINK="${candidates[0]}"; REALDEV="$target"; return 0
+}
+
+# ============================================================================
+#  Attesa della (ri)comparsa del disco -> aggiorna REALDEV col nodo corrente
+# ============================================================================
+wait_for_device() {
+    local timeout=${1:-$WAIT_TIMEOUT} waited=0 rd
+    while true; do
+        if [[ -e "$STABLE_LINK" ]]; then
+            rd="$(readlink -f "$STABLE_LINK" 2>/dev/null || true)"
+            if [[ -b "$rd" ]]; then
+                REALDEV="$rd"
+                (( waited > 0 )) && echo
+                return 0
+            fi
+        fi
+        (( waited >= timeout )) && { echo; return 1; }
+        sleep 2; waited=$((waited+2))
+        printf '\r%s[..]%s attendo la (ri)comparsa del disco (%ss)   ' "$YLW" "$RST" "$waited"
+    done
+}
+
+# ============================================================================
+#  (Ri)applica il read-only sul nodo corrente
+# ============================================================================
+set_readonly() {
+    [[ -b "$REALDEV" ]] || return 0
+    if blockdev --setro "$REALDEV" 2>/dev/null; then
+        log "Read-only impostato su $REALDEV"
+    else
+        warn "Read-only non impostato su $REALDEV (ddrescue non scrive comunque sulla sorgente)."
+    fi
+}
+
+# ============================================================================
+#  1. PRE-FLIGHT
+# ============================================================================
+[[ $EUID -eq 0 ]] || die "Esegui come root (sudo)."
+[[ -n "$SOURCE_ARG" && -n "$DEST_DIR" ]] || die "Uso: sudo $0 <sorgente> <cartella_dest> [case_id]"
+command -v ddrescue    >/dev/null || die "ddrescue non trovato: pacman -S ddrescue"
+command -v ddrescuelog >/dev/null || die "ddrescuelog non trovato: pacman -S ddrescue"
+command -v smartctl    >/dev/null || warn "smartctl assente: snapshot SMART saltato (pacman -S smartmontools)"
+[[ -d "$DEST_DIR" ]] || die "La cartella di destinazione $DEST_DIR non esiste."
+[[ -w "$DEST_DIR" ]] || die "La cartella di destinazione $DEST_DIR non e' scrivibile."
+: > "$LOG"
+
+log "Case ID         : $CASE_ID"
+log "Sorgente (arg)  : $SOURCE_ARG"
+log "Destinazione    : $DEST_DIR"
+echo
+
+# --- Risolvi il link stabile ---
+if resolve_stable_link "$SOURCE_ARG"; then
+    ok "Aggancio stabile via by-id: ${STABLE_LINK}"
+else
+    warn "Nessun link /dev/disk/by-id trovato per $SOURCE_ARG."
+    warn "Procedo usando '$STABLE_LINK' MA la resilienza al cambio nodo USB NON sara' garantita."
+fi
+
+# --- Assicura che il disco sia presente per i controlli iniziali ---
+log "Verifico la presenza del disco..."
+wait_for_device 120 || die "Disco non presente. Collega l'adattatore e riprova."
+ok "Disco presente: nodo corrente $REALDEV"
+echo
+
+# --- Mappa dei dischi (per non sbagliare device) ---
+echo "${YLW}==> Dischi presenti nel sistema:${RST}"
+lsblk -o NAME,SIZE,MODEL,SERIAL,TRAN,RO,MOUNTPOINTS | tee -a "$LOG"
+echo
+
+# --- La sorgente non deve essere montata ---
+if mount | grep -q "^${REALDEV}"; then
+    warn "Attenzione: $REALDEV (o sue partizioni) risulta montato. Smonta: umount ${REALDEV}*"
+fi
+
+# --- Spazio destinazione vs dimensione sorgente ---
+SRC_BYTES=$(blockdev --getsize64 "$REALDEV" 2>/dev/null || echo 0)
+DST_AVAIL=$(df -PB1 "$DEST_DIR" | awk 'NR==2{print $4}')
+SRC_HR=$(numfmt --to=iec "$SRC_BYTES" 2>/dev/null || echo "$SRC_BYTES")
+DST_HR=$(numfmt --to=iec "$DST_AVAIL" 2>/dev/null || echo "$DST_AVAIL")
+log "Dimensione sorgente: $SRC_HR   |   Spazio libero destinazione: $DST_HR"
+(( DST_AVAIL >= SRC_BYTES )) || die "Spazio insufficiente sulla destinazione. Servono almeno $SRC_HR."
+
+# --- La destinazione non deve stare sullo stesso disco sorgente ---
+SRC_DISK=$(lsblk -no PKNAME "$REALDEV" 2>/dev/null || basename "$REALDEV")
+[[ -n "$SRC_DISK" ]] || SRC_DISK="$(basename "$REALDEV")"
+DST_SRC=$(df --output=source "$DEST_DIR" | tail -1)
+if [[ "$DST_SRC" == *"$(basename "$REALDEV")"* || ( -n "$SRC_DISK" && "$DST_SRC" == *"$SRC_DISK"* ) ]]; then
+    die "La destinazione sembra trovarsi sullo stesso disco sorgente! Cambia destinazione."
+fi
+
+# --- Block size fisico (informativo) ---
+PBSZ=$(blockdev --getpbsz "$REALDEV" 2>/dev/null || echo "n/d")
+log "Block size fisico rilevato: $PBSZ  (script impostato su BS=$BS)"
+
+# --- CONFERMA ESPLICITA ---
+echo
+echo "${RED}######################  CONFERMA OBBLIGATORIA  ######################${RST}"
+echo "Aggancio stabile  : ${YLW}${STABLE_LINK}${RST}"
+echo "Nodo corrente     : ${YLW}${REALDEV}${RST}"
+echo "Immagine di output: $IMG"
+echo "Digita esattamente ${GRN}CONFERMO${RST} per procedere (qualsiasi altra cosa annulla):"
+read -r REPLY
+[[ "$REPLY" == "CONFERMO" ]] || die "Operazione annullata dall'utente."
+
+# ============================================================================
+#  2. SNAPSHOT DIAGNOSTICO (catena di custodia)
+# ============================================================================
+DEV_MODEL=$(lsblk -dno MODEL  "$REALDEV" 2>/dev/null | xargs)
+DEV_SERIAL=$(lsblk -dno SERIAL "$REALDEV" 2>/dev/null | xargs)
+DDR_VER=$(ddrescue --version | head -1)
+
+if command -v smartctl >/dev/null; then
+    log "Acquisizione snapshot SMART (provo pass-through SAT per il bridge USB)..."
+    {
+        echo "### tentativo standard ###"; smartctl -x "$REALDEV"
+        echo "### tentativo -d sat (bridge USB) ###"; smartctl -d sat -x "$REALDEV"
+    } >> "${DEST_DIR}/${CASE_ID}.smart-pre.txt" 2>&1 || \
+        warn "smartctl ha restituito errori (normale su disco malato / alcuni bridge non passano lo SMART)."
+fi
+
+# ============================================================================
+#  3. PROTEZIONE READ-ONLY INIZIALE
+# ============================================================================
+set_readonly
+
+# ============================================================================
+#  4. FUNZIONE: esecuzione di una fase con resilienza a freeze e re-enumerazione
+# ============================================================================
+run_phase() {
+    local label="$1"; shift
+    local extra=("$@")
+    local attempt=0 choice
+
+    echo
+    log "${YLW}===== $label =====${RST}"
+    while true; do
+        attempt=$((attempt+1))
+
+        # assicura che il disco sia presente (gestisce reset del bridge USB)
+        if ! wait_for_device "$WAIT_TIMEOUT"; then
+            warn "Disco non ricomparso entro ${WAIT_TIMEOUT}s."
+            echo -n "[r] riprova attesa   [s] salta fase   [q] esci: "
+            read -r choice
+            case "$choice" in s|S) break;; q|Q) return 1;; *) continue;; esac
+        fi
+        set_readonly
+
+        log "$label - tentativo #$attempt (nodo corrente: $REALDEV)"
+        # -d idirect | -b block | -T timeout | -O reopen-on-error (ri-risolve il symlink)
+        ddrescue -d -b "$BS" -T "$TIMEOUT" -O "${extra[@]}" \
+                 "$STABLE_LINK" "$IMG" "$MAP" 2>&1 | tee -a "$LOG"
+        local rc=${PIPESTATUS[0]}
+
+        if [[ $rc -eq 0 ]]; then
+            ok "$label completata (ddrescue exit 0)."
+            break
+        fi
+
+        warn "$label interrotta (exit $rc): freeze/timeout del controller o reset del bridge USB."
+        echo "${YLW}Opzioni:${RST}"
+        echo "   [r] power-cycle eseguito -> attendi ricomparsa e riprendi"
+        echo "   [s] salta alla fase successiva"
+        echo "   [q] termina e vai a hash/manifest"
+        echo -n "Scelta [r/s/q]: "
+        read -r choice
+        case "$choice" in
+            r|R) log "Riprendo dopo ricomparsa del disco..." ;;   # il loop richiama wait_for_device
+            s|S) warn "$label saltata dall'utente."; break ;;
+            q|Q) warn "Imaging interrotto dall'utente."; return 1 ;;
+            *)   warn "Scelta non valida, riprovo la fase." ;;
+        esac
+    done
+    ddrescuelog -t "$MAP" 2>/dev/null | tee -a "$LOG"
+    return 0
+}
+
+# ============================================================================
+#  5. ESECUZIONE DELLE FASI
+# ============================================================================
+START_TS=$(date +%s)
+
+run_phase "FASE 1 - lettura veloce in avanti (no-scrape/no-trim)" -n -N || true
+run_phase "FASE 2 - lettura all'indietro (no-scrape)" -n -R || true
+
+echo
+echo "${YLW}La Fase 3 esegue retry sulle aree danneggiate: stressa il controller.${RST}"
+echo -n "Eseguire la Fase 3 (retry mirati)? [s/N]: "
+read -r do3
+if [[ "$do3" =~ ^[sS]$ ]]; then
+    run_phase "FASE 3 - retry mirati (r3)" -r3 || true
+else
+    log "Fase 3 saltata su scelta dell'utente."
+fi
+
+END_TS=$(date +%s)
+
+# ============================================================================
+#  6. VERIFICA INTEGRITA' + MANIFEST (catena di custodia)
+# ============================================================================
+log "Calcolo riepilogo recupero..."
+RESCUE_SUMMARY=$(ddrescuelog -t "$MAP" 2>/dev/null)
+
+log "Calcolo hash SHA-256 dell'immagine (puo' richiedere tempo)..."
+IMG_SHA=$(sha256sum "$IMG" | awk '{print $1}')
+MAP_SHA=$(sha256sum "$MAP" | awk '{print $1}')
+
+cat > "$MANIFEST" <<EOF
+===============================================================================
+ MANIFEST DI ACQUISIZIONE FORENSE  (acquisizione via adattatore USB-SATA)
+===============================================================================
+ Case ID            : $CASE_ID
+ Data/ora inizio    : $(date -d @"$START_TS" '+%Y-%m-%d %H:%M:%S')
+ Data/ora fine      : $(date -d @"$END_TS"   '+%Y-%m-%d %H:%M:%S')
+ Operatore          : __________________________  (compilare)
+-------------------------------------------------------------------------------
+ DISPOSITIVO SORGENTE
+   Aggancio stabile : $STABLE_LINK
+   Nodo finale      : $REALDEV
+   Modello          : ${DEV_MODEL:-n/d}
+   Seriale          : ${DEV_SERIAL:-n/d}
+   Dimensione       : $SRC_HR ($SRC_BYTES byte)
+   Block size phys. : $PBSZ
+-------------------------------------------------------------------------------
+ STRUMENTO
+   ddrescue         : $DDR_VER
+   Parametri        : -d -b $BS -T $TIMEOUT -O  (+ fasi -n -N / -n -R / -r3)
+-------------------------------------------------------------------------------
+ OUTPUT
+   Immagine         : $IMG
+   Mapfile          : $MAP
+   SHA-256 immagine : $IMG_SHA
+   SHA-256 mapfile  : $MAP_SHA
+-------------------------------------------------------------------------------
+ RIEPILOGO RECUPERO (ddrescuelog -t)
+$RESCUE_SUMMARY
+===============================================================================
+EOF
+
+echo
+ok "Acquisizione terminata."
+echo "${GRN}Manifest:${RST} $MANIFEST"
+echo "${GRN}Immagine:${RST} $IMG"
+echo
+cat "$MANIFEST"
+
+echo
+echo "${CYN}PROSSIMI PASSI (sull'IMMAGINE, mai piu' sul disco):${RST}"
+echo "  1) Ispeziona partizioni/filesystem : sudo testdisk $IMG"
+echo "  2) Se il FS e' irrecuperabile       : sudo photorec $IMG"
+echo "  3) Analisi forense con timeline     : mmls $IMG ; fls / icat (sleuthkit)"
+echo
+echo "Conserva ${CASE_ID}.manifest.txt + .smart-pre.txt + .map come prova di integrita'."
