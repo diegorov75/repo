@@ -1,0 +1,427 @@
+<#
+.SYNOPSIS
+    Audit e bonifica degli oggetti computer disabilitati in Active Directory
+    con secure channel / machine account password non rinnovata.
+
+.DESCRIPTION
+    Classifica gli oggetti computer disabilitati in una OU e, in modalita' Remediate:
+      1. salva lo stato pre-intervento (OU, gruppi, descrizione, UAC) in CSV;
+      2. riabilita l'oggetto AD (Enable-ADAccount);
+      3. verifica la raggiungibilita' (DNS + WinRM 5985);
+      4. via PowerShell remoting verifica il secure channel e, se rotto, esegue
+         Test-ComputerSecureChannel -Repair (oppure Reset-ComputerMachinePassword
+         con -ForcePasswordReset);
+      5. riverifica il canale e, con -RevertOnFailure, ridisabilita gli oggetti non riparati.
+
+    Gli oggetti con ultimo logon oltre -MaxInactiveDays, o senza ultimo logon, NON vengono
+    toccati automaticamente: sono segnalati come "DaVerificareSOC" (possibili asset
+    dismessi, clonati o non in inventario). Se si indica esplicitamente -ComputerName,
+    l'operatore se ne assume la verifica e la regola dell'inattivita' viene ignorata.
+
+    Tutte le modifiche supportano -WhatIf. Il log CSV e il transcript sono salvati in -OutputPath.
+
+.PARAMETER SearchBase
+    DN della OU da analizzare (es. "OU=Workstation,OU=AUSL,DC=dominio,DC=local").
+
+.PARAMETER Mode
+    Audit (default, sola lettura) oppure Remediate.
+
+.PARAMETER Server
+    DC da usare per tutte le operazioni AD e per il repair del secure channel (consigliato fisso).
+
+.PARAMETER MinPasswordAgeDays
+    Considera in scope solo gli oggetti con PasswordLastSet piu' vecchio di N giorni (default 60).
+
+.PARAMETER MaxInactiveDays
+    Oltre N giorni dall'ultimo logon l'oggetto e' "DaVerificareSOC" (default 180).
+
+.PARAMETER ComputerName
+    Elenco esplicito di computer (nomi SAMAccountName senza "$"). Bypassa la ricerca per OU.
+
+.PARAMETER ExcludeNamePattern
+    Wildcard di esclusione sul nome (es. "SRV-*").
+
+.PARAMETER ForcePasswordReset
+    Esegue Reset-ComputerMachinePassword anche se il secure channel risulta integro.
+
+.PARAMETER RevertOnFailure
+    Ridisabilita l'oggetto AD se dopo l'intervento il secure channel non risulta valido
+    o il client non e' raggiungibile.
+
+.PARAMETER MaxObjects
+    Freno di sicurezza: numero massimo di oggetti lavorati per esecuzione (default 50).
+
+.PARAMETER Credential
+    Account AD con delega minima (Reset password + Enable/Disable account sulla OU).
+    Richiesto in Remediate; se omesso viene richiesto interattivamente.
+
+.PARAMETER TicketReference
+    Riferimento ticket OTRS riportato nel log.
+
+.PARAMETER Force
+    Salta la conferma interattiva iniziale in Remediate.
+
+.EXAMPLE
+    .\Repair-DisabledComputerObjects.ps1 -SearchBase "OU=PC,DC=ausl,DC=local" -Server dc01.ausl.local
+
+.EXAMPLE
+    .\Repair-DisabledComputerObjects.ps1 -SearchBase "OU=PC,DC=ausl,DC=local" -Server dc01.ausl.local `
+        -Mode Remediate -WhatIf -TicketReference "2026110912345"
+
+.EXAMPLE
+    .\Repair-DisabledComputerObjects.ps1 -SearchBase "OU=PC,DC=ausl,DC=local" -Server dc01.ausl.local `
+        -Mode Remediate -ComputerName PC-0123,PC-0456 -RevertOnFailure -TicketReference "2026110912345"
+
+.NOTES
+    Requisiti: PowerShell 5.1+, modulo RSAT ActiveDirectory, WinRM abilitato sui client,
+    account operatore amministratore locale sui client (per il remoting) e account -Credential
+    con i diritti AD delegati. Eseguire prima in Audit e poi in Remediate con -WhatIf.
+    Classificazione: USO INTERNO RISERVATO.
+#>
+[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$SearchBase,
+
+    [ValidateSet('Audit', 'Remediate')]
+    [string]$Mode = 'Audit',
+
+    [string]$Server,
+
+    [ValidateRange(1, 3650)]
+    [int]$MinPasswordAgeDays = 60,
+
+    [ValidateRange(1, 3650)]
+    [int]$MaxInactiveDays = 180,
+
+    [string[]]$ComputerName,
+
+    [string]$ExcludeNamePattern,
+
+    [switch]$ForcePasswordReset,
+
+    [switch]$RevertOnFailure,
+
+    [ValidateRange(1, 5000)]
+    [int]$MaxObjects = 50,
+
+    [string]$OutputPath = (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'SecureChannelRemediation'),
+
+    [System.Management.Automation.PSCredential]$Credential,
+
+    [string]$TicketReference = '',
+
+    [switch]$Force
+)
+
+Set-StrictMode -Version 1.0
+$ErrorActionPreference = 'Stop'
+
+# ---------------------------------------------------------------- Inizializzazione
+Import-Module ActiveDirectory -ErrorAction Stop
+
+$timestamp  = Get-Date -Format 'yyyyMMdd_HHmmss'
+New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null
+$logCsv     = Join-Path $OutputPath ("SecureChannel_{0}_{1}.csv" -f $Mode, $timestamp)
+$backupCsv  = Join-Path $OutputPath ("StatoPreIntervento_{0}.csv" -f $timestamp)
+$transcript = Join-Path $OutputPath ("Transcript_{0}_{1}.log" -f $Mode, $timestamp)
+$operator   = "{0}\{1}" -f $env:USERDOMAIN, $env:USERNAME
+
+$script:Log    = New-Object System.Collections.Generic.List[object]
+$script:Backup = New-Object System.Collections.Generic.List[object]
+
+$adParams = @{}
+if ($Server)     { $adParams['Server']     = $Server }
+if ($Credential) { $adParams['Credential'] = $Credential }
+
+# ---------------------------------------------------------------- Funzioni
+function Test-TcpPort {
+    param([string]$HostName, [int]$Port, [int]$TimeoutMs = 1500)
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $iar = $client.BeginConnect($HostName, $Port, $null, $null)
+        if ($iar.AsyncWaitHandle.WaitOne($TimeoutMs, $false) -and $client.Connected) {
+            $client.EndConnect($iar)
+            return $true
+        }
+        return $false
+    }
+    catch { return $false }
+    finally { $client.Close() }
+}
+
+function Test-DnsResolution {
+    param([string]$HostName)
+    try {
+        $addr = [System.Net.Dns]::GetHostAddresses($HostName)
+        return (@($addr).Count -gt 0)
+    }
+    catch { return $false }
+}
+
+function Add-LogEntry {
+    param(
+        $Computer,
+        [string]$Category,
+        [string]$Action,
+        [string]$Result,
+        [string]$Details = '',
+        [hashtable]$Info = @{}
+    )
+    $entry = [pscustomobject][ordered]@{
+        Timestamp         = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        Operatore         = $operator
+        Ticket            = $TicketReference
+        Computer          = $Computer.Name
+        DistinguishedName = $Computer.DistinguishedName
+        Categoria         = $Category
+        PasswordLastSet   = $Computer.PasswordLastSet
+        EtaPasswordGiorni = $Info['PwdAge']
+        UltimoLogon       = $Computer.LastLogonDate
+        InattivoGiorni    = $Info['Inactive']
+        SistemaOperativo  = $Computer.OperatingSystem
+        GruppiAD          = $Info['Groups']
+        ChiaviBitLockerAD = $Info['BitLocker']
+        DnsRisolto        = $Info['Dns']
+        WinRM5985         = $Info['WinRM']
+        Azione            = $Action
+        Esito             = $Result
+        Dettagli          = $Details
+    }
+    $script:Log.Add($entry)
+    return $entry
+}
+
+# Scriptblock eseguito sul client via remoting
+$remoteBlock = {
+    param($dc, $cred, $forceReset)
+
+    $res = [ordered]@{
+        ComputerName  = $env:COMPUTERNAME
+        ChannelBefore = $false
+        Action        = 'Nessuna'
+        ChannelAfter  = $false
+        Error         = ''
+    }
+    $scParams = @{}
+    if ($dc) { $scParams['Server'] = $dc }
+
+    try {
+        try   { $res.ChannelBefore = [bool](Test-ComputerSecureChannel @scParams -ErrorAction Stop) }
+        catch { $res.ChannelBefore = $false }
+
+        if ($forceReset -or -not $res.ChannelBefore) {
+            $repairParams = @{} + $scParams
+            if ($cred) { $repairParams['Credential'] = $cred }
+
+            if ($forceReset -and $res.ChannelBefore) {
+                Reset-ComputerMachinePassword @repairParams -ErrorAction Stop
+                $res.Action = 'ResetPassword'
+            }
+            else {
+                Test-ComputerSecureChannel -Repair @repairParams -ErrorAction Stop | Out-Null
+                $res.Action = 'Repair'
+            }
+        }
+
+        try   { $res.ChannelAfter = [bool](Test-ComputerSecureChannel @scParams -ErrorAction Stop) }
+        catch { $res.ChannelAfter = $false }
+    }
+    catch {
+        $res.Error = $_.Exception.Message
+    }
+    [pscustomobject]$res
+}
+
+# ---------------------------------------------------------------- Esecuzione
+Start-Transcript -Path $transcript -Append | Out-Null
+try {
+    Write-Host ("Modalita': {0} | SearchBase: {1} | Server: {2}" -f $Mode, $SearchBase, $(if ($Server) { $Server } else { '(auto)' })) -ForegroundColor Cyan
+
+    if ($Mode -eq 'Remediate' -and -not $Credential) {
+        Write-Host "Inserire l'account AD con delega (Reset password + Enable/Disable account)." -ForegroundColor Yellow
+        $Credential = Get-Credential -Message 'Account AD delegato'
+        $adParams['Credential'] = $Credential
+    }
+
+    # --- Recupero candidati
+    $props = @('Enabled', 'PasswordLastSet', 'LastLogonDate', 'OperatingSystem',
+               'Description', 'DNSHostName', 'whenCreated', 'whenChanged', 'userAccountControl')
+
+    if ($ComputerName) {
+        $candidates = foreach ($n in $ComputerName) {
+            $sam = $n.TrimEnd('$')
+            try { Get-ADComputer -Identity $sam -Properties $props @adParams }
+            catch { Write-Warning ("Oggetto non trovato in AD: {0}" -f $sam) }
+        }
+        $manualSelection = $true
+    }
+    else {
+        $candidates = Get-ADComputer -SearchBase $SearchBase -SearchScope Subtree `
+                        -Filter 'Enabled -eq $false' -Properties $props @adParams
+        $manualSelection = $false
+    }
+    $candidates = @($candidates | Where-Object { $_ })
+    Write-Host ("Oggetti candidati trovati: {0}" -f $candidates.Count)
+
+    # --- Classificazione
+    $now      = Get-Date
+    $work     = New-Object System.Collections.Generic.List[object]
+    $skipped  = 0
+
+    foreach ($c in $candidates) {
+        $pwdAge   = if ($c.PasswordLastSet) { [int]($now - $c.PasswordLastSet).TotalDays } else { $null }
+        $inactive = if ($c.LastLogonDate)   { [int]($now - $c.LastLogonDate).TotalDays }   else { $null }
+        $info     = @{ PwdAge = $pwdAge; Inactive = $inactive; Groups = ''; BitLocker = ''; Dns = ''; WinRM = '' }
+
+        if ($ExcludeNamePattern -and $c.Name -like $ExcludeNamePattern) {
+            [void](Add-LogEntry $c 'Escluso' 'Nessuna' 'Saltato' 'Corrisponde a ExcludeNamePattern' $info)
+            $skipped++; continue
+        }
+        if ($c.Enabled) {
+            [void](Add-LogEntry $c 'GiaAbilitato' 'Nessuna' 'Saltato' 'Oggetto gia abilitato: valutare solo il secure channel' $info)
+            $skipped++; continue
+        }
+        if (-not $c.PasswordLastSet) {
+            [void](Add-LogEntry $c 'DaVerificareSOC' 'Nessuna' 'Saltato' 'PasswordLastSet assente: oggetto mai joinato o anomalo' $info)
+            $skipped++; continue
+        }
+        if ($pwdAge -lt $MinPasswordAgeDays) {
+            [void](Add-LogEntry $c 'NonInScope' 'Nessuna' 'Saltato' ("Password rinnovata da {0} gg (< soglia {1})" -f $pwdAge, $MinPasswordAgeDays) $info)
+            $skipped++; continue
+        }
+        if (-not $manualSelection) {
+            if ($null -eq $inactive -or $inactive -gt $MaxInactiveDays) {
+                $why = if ($null -eq $inactive) { 'Ultimo logon assente' } else { "Inattivo da $inactive gg (> soglia $MaxInactiveDays)" }
+                [void](Add-LogEntry $c 'DaVerificareSOC' 'Nessuna' 'Saltato' ("$why: verificare asset in inventario / Vision One prima di riabilitare") $info)
+                $skipped++; continue
+            }
+        }
+
+        # Oggetto eleggibile: raccolta dati di contesto
+        $target = if ($c.DNSHostName) { $c.DNSHostName } else { $c.Name }
+        try { $info.Groups = @(Get-ADPrincipalGroupMembership -Identity $c.DistinguishedName @adParams).Count } catch { $info.Groups = 'n/d' }
+        try {
+            $info.BitLocker = @(Get-ADObject -SearchBase $c.DistinguishedName -SearchScope OneLevel `
+                                  -Filter "objectClass -eq 'msFVE-RecoveryInformation'" @adParams).Count
+        } catch { $info.BitLocker = 'n/d' }
+        $info.Dns   = Test-DnsResolution -HostName $target
+        $info.WinRM = if ($info.Dns) { Test-TcpPort -HostName $target -Port 5985 } else { $false }
+
+        $work.Add([pscustomobject]@{ Computer = $c; Target = $target; Info = $info })
+    }
+
+    Write-Host ("Eleggibili: {0} | Saltati/da verificare: {1}" -f $work.Count, $skipped) -ForegroundColor Cyan
+
+    if ($work.Count -gt $MaxObjects) {
+        Write-Warning ("Eleggibili ({0}) oltre MaxObjects ({1}): verranno lavorati solo i primi {1}." -f $work.Count, $MaxObjects)
+        $work = [System.Collections.Generic.List[object]]@($work | Select-Object -First $MaxObjects)
+    }
+
+    # --- Audit
+    if ($Mode -eq 'Audit') {
+        foreach ($w in $work) {
+            [void](Add-LogEntry $w.Computer 'Eleggibile' 'Nessuna' 'AuditOnly' 'Nessuna modifica effettuata' $w.Info)
+        }
+    }
+    # --- Remediate
+    else {
+        if ($work.Count -gt 0 -and -not $Force -and -not $WhatIfPreference) {
+            $answer = Read-Host ("Verranno riabilitati e riparati {0} oggetti. Digitare CONFERMA per procedere" -f $work.Count)
+            if ($answer -ne 'CONFERMA') { throw 'Operazione annullata dall''operatore.' }
+        }
+
+        foreach ($w in $work) {
+            $c = $w.Computer
+            $info = $w.Info
+            Write-Host ("--- {0}" -f $c.Name) -ForegroundColor White
+
+            # 1. Stato pre-intervento
+            $groupNames = ''
+            try { $groupNames = (@(Get-ADPrincipalGroupMembership -Identity $c.DistinguishedName @adParams) | Select-Object -ExpandProperty Name) -join ';' } catch { $groupNames = 'n/d' }
+            $script:Backup.Add([pscustomobject]@{
+                Name = $c.Name; DistinguishedName = $c.DistinguishedName; SID = $c.SID.Value
+                Description = $c.Description; UserAccountControl = $c.userAccountControl
+                PasswordLastSet = $c.PasswordLastSet; LastLogonDate = $c.LastLogonDate; Groups = $groupNames
+            })
+
+            # 2. Abilitazione
+            $enabled = $false
+            if ($PSCmdlet.ShouldProcess($c.Name, 'Enable-ADAccount')) {
+                try {
+                    Enable-ADAccount -Identity $c.DistinguishedName @adParams
+                    $enabled = $true
+                }
+                catch {
+                    [void](Add-LogEntry $c 'Eleggibile' 'Enable-ADAccount' 'ERRORE' $_.Exception.Message $info)
+                    Write-Warning ("{0}: abilitazione fallita - {1}" -f $c.Name, $_.Exception.Message)
+                    continue
+                }
+            }
+            else {
+                [void](Add-LogEntry $c 'Eleggibile' 'Enable-ADAccount' 'WhatIf' 'Simulazione: nessuna modifica' $info)
+                continue
+            }
+
+            # 3. Raggiungibilita'
+            if (-not $info.WinRM) {
+                $detail = 'Oggetto abilitato ma client non raggiungibile via WinRM (offline, DNS, firewall): verificare il canale al prossimo avvio.'
+                $result = 'AbilitatoNonVerificato'
+                if ($RevertOnFailure -and $PSCmdlet.ShouldProcess($c.Name, 'Disable-ADAccount (rollback)')) {
+                    Disable-ADAccount -Identity $c.DistinguishedName @adParams
+                    $detail = 'Client non raggiungibile: oggetto ridisabilitato (RevertOnFailure).'
+                    $result = 'RipristinatoDisabilitato'
+                }
+                [void](Add-LogEntry $c 'Eleggibile' 'Enable-ADAccount' $result $detail $info)
+                continue
+            }
+
+            # 4. Verifica / riparazione secure channel
+            try {
+                $r = Invoke-Command -ComputerName $w.Target -ScriptBlock $remoteBlock `
+                        -ArgumentList $Server, $Credential, $ForcePasswordReset.IsPresent -ErrorAction Stop
+            }
+            catch {
+                $detail = "Remoting fallito: $($_.Exception.Message). Se Kerberos non e' valido il segreto del client e' disallineato: riparare in locale con admin locale (Test-ComputerSecureChannel -Repair)."
+                $result = 'ERRORE_Remoting'
+                if ($RevertOnFailure -and $PSCmdlet.ShouldProcess($c.Name, 'Disable-ADAccount (rollback)')) {
+                    Disable-ADAccount -Identity $c.DistinguishedName @adParams
+                    $result = 'RipristinatoDisabilitato'
+                }
+                [void](Add-LogEntry $c 'Eleggibile' 'Invoke-Command' $result $detail $info)
+                Write-Warning ("{0}: {1}" -f $c.Name, $detail)
+                continue
+            }
+
+            # 5. Esito
+            if ($r.ChannelAfter) {
+                $detail = "Canale prima: $($r.ChannelBefore); azione: $($r.Action); canale dopo: True"
+                [void](Add-LogEntry $c 'Eleggibile' $r.Action 'OK' $detail $info)
+                Write-Host ("{0}: OK ({1})" -f $c.Name, $r.Action) -ForegroundColor Green
+            }
+            else {
+                $detail = "Canale prima: $($r.ChannelBefore); azione: $($r.Action); canale dopo: False; errore: $($r.Error)"
+                $result = 'KO_SecureChannel'
+                if ($RevertOnFailure -and $PSCmdlet.ShouldProcess($c.Name, 'Disable-ADAccount (rollback)')) {
+                    Disable-ADAccount -Identity $c.DistinguishedName @adParams
+                    $result = 'RipristinatoDisabilitato'
+                }
+                [void](Add-LogEntry $c 'Eleggibile' $r.Action $result $detail $info)
+                Write-Warning ("{0}: {1}" -f $c.Name, $detail)
+            }
+        }
+    }
+}
+finally {
+    if ($script:Log.Count -gt 0) {
+        $script:Log | Export-Csv -Path $logCsv -NoTypeInformation -Encoding UTF8 -Delimiter ';'
+        Write-Host ("Log CSV: {0}" -f $logCsv) -ForegroundColor Cyan
+        Write-Host "Riepilogo esiti:" -ForegroundColor Cyan
+        $script:Log | Group-Object Esito | Sort-Object Name | ForEach-Object { Write-Host ("  {0,-26} {1}" -f $_.Name, $_.Count) }
+    }
+    if ($script:Backup.Count -gt 0) {
+        $script:Backup | Export-Csv -Path $backupCsv -NoTypeInformation -Encoding UTF8 -Delimiter ';'
+        Write-Host ("Stato pre-intervento: {0}" -f $backupCsv) -ForegroundColor Cyan
+    }
+    Stop-Transcript | Out-Null
+}
